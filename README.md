@@ -30,11 +30,30 @@
 
 另注：有些问题配置文件管不了（如 Shadowrocket App 内的「禁用 STUN」开关），报告会单独列为「需在 App 里确认」。
 
-## 用法（目标形态）
+## 用法
+需要 MoonBit 工具链（https://www.moonbitlang.com/download）：
 ```bash
-config-doctor check ./my.conf
-config-doctor check ./my.conf --format json
+moon run . -- fixtures/bad.conf
+moon run . -- fixtures/good.conf --format json
+moon test
 ```
+`bad.conf` 应触发 11 条发现（严重 6、警告 5），`good.conf` 应输出「没发现问题」。
 
 ## 测试
 `fixtures/` 下是脱敏示例配置：`bad.conf` 应触发多条严重项，`good.conf` 应基本干净。验收复现：对两个示例各跑一遍，对比输出。
+
+## 示例输出（真实运行）
+`moon run . -- fixtures/bad.conf` 输出节选：
+```
+Config Doctor 体检报告：fixtures/bad.conf
+共 11 条：严重 6，警告 5，提示 0
+
+[严重] DNS-02（第 3 行）DNS 配置包含 system 回退，加密 DNS 超时时会回退到系统/运营商解析
+  修复：删掉 system，只保留加密 DNS（https://…/dns-query 或 tls://…）
+[严重] DNS-03（第 15 行）GEOIP 规则缺 no-resolve，域名会先被本地 DNS 解析
+  修复：改成 GEOIP,CN,DIRECT,no-resolve
+[严重] RTC-01（整份配置）没有拦截 STUN 域名的规则，WebRTC 可能暴露真实 IP
+  修复：加 DOMAIN-KEYWORD,stun,REJECT（或更精确的 DOMAIN-SUFFIX 规则）
+……
+```
+`moon test`：3 个测试全部通过（bad 触发严重项、good 干净、JSON 报告含检查编号）。
