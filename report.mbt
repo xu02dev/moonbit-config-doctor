@@ -1,7 +1,8 @@
 /// 汇总全部检查并格式化报告（文本 / JSON）。
 
 ///|
-/// 对整份配置跑全部 11 条检查，返回发现列表（严重在前）。
+/// 对整份配置跑全部检查：静态检查（DNS/WebRTC/路由）+
+/// 规则命中模拟诊断（SIM-*，带模拟证据），返回发现列表（严重在前）。
 pub fn check_config(content : String) -> Array[Finding] {
   let lines = parse_lines(content)
   let all : Array[Finding] = []
@@ -15,6 +16,7 @@ pub fn check_config(content : String) -> Array[Finding] {
   all.append(check_domestic_cdn(lines))
   all.append(check_pcdn(lines))
   all.append(check_final(lines))
+  all.append(check_simulation(content))
   let sorted : Array[Finding] = []
   for level in ["严重", "警告", "提示"] {
     for item in all {
@@ -78,6 +80,14 @@ pub fn format_report(findings : Array[Finding], source_name : String) -> String 
 }
 
 ///|
+/// 完整文本报告：体检发现 + 规则命中模拟表。
+pub fn format_report_full(content : String, source_name : String) -> String {
+  format_report(check_config(content), source_name) +
+  "\n" +
+  format_simulation(simulate_all(content))
+}
+
+///|
 fn json_escape(s : String) -> String {
   let mut out = ""
   for c in s {
@@ -112,6 +122,58 @@ pub fn format_json(findings : Array[Finding]) -> String {
       "\",\"fix\":\"" +
       json_escape(item.fix) +
       "\"}"
+  }
+  out += "]}"
+  out
+}
+
+///|
+/// 完整 JSON 报告：findings + simulation 数组（每个探针的期望/实际/命中行）。
+pub fn format_json_full(content : String) -> String {
+  let findings = check_config(content)
+  let mut out = "{\"findings\":["
+  let mut first = true
+  for item in findings {
+    if !first {
+      out += ","
+    }
+    first = false
+    out += "{\"code\":\"" +
+      item.code +
+      "\",\"level\":\"" +
+      item.level +
+      "\",\"line\":" +
+      item.line.to_string() +
+      ",\"message\":\"" +
+      json_escape(item.message) +
+      "\",\"fix\":\"" +
+      json_escape(item.fix) +
+      "\"}"
+  }
+  out += "],\"simulation\":["
+  first = true
+  for result in simulate_all(content) {
+    if !first {
+      out += ","
+    }
+    first = false
+    out += "{\"domain\":\"" +
+      json_escape(result.domain) +
+      "\",\"label\":\"" +
+      json_escape(result.label) +
+      "\",\"expect\":\"" +
+      result.expect +
+      "\",\"policy\":\"" +
+      json_escape(result.policy) +
+      "\",\"policy_class\":\"" +
+      result.policy_class +
+      "\",\"hit_line\":" +
+      result.hit_no.to_string() +
+      ",\"hit_rule\":\"" +
+      json_escape(result.hit_raw) +
+      "\",\"uncertain_line\":" +
+      result.uncertain_no.to_string() +
+      "}"
   }
   out += "]}"
   out
