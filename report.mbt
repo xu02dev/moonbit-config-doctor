@@ -4,6 +4,16 @@
 /// 对整份配置跑全部检查：静态检查（DNS/WebRTC/路由）+
 /// 规则命中模拟诊断（SIM-*，带模拟证据），返回发现列表（严重在前）。
 pub fn check_config(content : String) -> Array[Finding] {
+  check_config_probes(content, builtin_probes())
+}
+
+///|
+/// 同 check_config，但模拟诊断使用指定探针（内置 + --probe 自定义），
+/// 自定义探针的误路由同样进发现列表和退出码。
+pub fn check_config_probes(
+  content : String,
+  probes : Array[Probe],
+) -> Array[Finding] {
   let lines = parse_lines(content)
   let all : Array[Finding] = []
   all.append(check_dns_servers(lines))
@@ -16,7 +26,7 @@ pub fn check_config(content : String) -> Array[Finding] {
   all.append(check_domestic_cdn(lines))
   all.append(check_pcdn(lines))
   all.append(check_final(lines))
-  all.append(check_simulation(content))
+  all.append(check_simulation_probes(content, probes))
   let sorted : Array[Finding] = []
   for level in ["严重", "警告", "提示"] {
     for item in all {
@@ -75,27 +85,50 @@ pub fn format_report(findings : Array[Finding], source_name : String) -> String 
     }
   }
   out += "\n需在 App 里确认（配置文件管不了）：Shadowrocket 设置 → UDP → " +
-    "开启「禁用 STUN」、关闭 UDP 转发、全局路由选「配置」。\n"
+    "开启「禁用 STUN」、关闭 UDP 转发、全局路由选「配置」。\n" +
+    "说明：本工具只做本地静态检查，不联网、不上传配置；报告会回显规则原文，" +
+    "分享前请先脱敏（规则集 URL 可能带 token）。探针期望是通行默认画像" +
+    "（国内直连/国外代理/STUN 拒绝，普通探针按 TCP/443、STUN 按 UDP/3478 模拟）。\n"
   out
 }
 
 ///|
 /// 完整文本报告：体检发现 + 规则命中模拟表。
 pub fn format_report_full(content : String, source_name : String) -> String {
-  format_report(check_config(content), source_name) +
+  format_report_full_probes(content, source_name, builtin_probes())
+}
+
+///|
+/// 完整文本报告（指定探针，含 --probe 自定义探针）。
+pub fn format_report_full_probes(
+  content : String,
+  source_name : String,
+  probes : Array[Probe],
+) -> String {
+  format_report(check_config_probes(content, probes), source_name) +
   "\n" +
-  format_simulation(simulate_all(content))
+  format_simulation(simulate_with_probes(content, probes))
 }
 
 ///|
 fn json_escape(s : String) -> String {
+  let hex = "0123456789abcdef"
   let mut out = ""
   for c in s {
     match c {
       '"' => out += "\\\""
       '\\' => out += "\\\\"
       '\n' => out += "\\n"
-      _ => out += "\{c}"
+      '\r' => out += "\\r"
+      '\t' => out += "\\t"
+      _ =>
+        if c < ' ' {
+          let code = c.to_int()
+          let digits = chars_of(hex)
+          out += "\\u00\{digits[code / 16]}\{digits[code % 16]}"
+        } else {
+          out += "\{c}"
+        }
     }
   }
   out
@@ -130,7 +163,40 @@ pub fn format_json(findings : Array[Finding]) -> String {
 ///|
 /// 完整 JSON 报告：findings + simulation 数组（每个探针的期望/实际/命中行）。
 pub fn format_json_full(content : String) -> String {
-  let findings = check_config(content)
+  format_json_full_probes(content, builtin_probes())
+}
+
+///|
+/// 完整 JSON 报告（指定探针）：findings 与 simulation 都含自定义探针。
+pub fn format_json_full_probes(
+  content : String,
+  probes : Array[Probe],
+) -> String {
+  format_json_parts(
+    check_config_probes(content, probes),
+    simulate_with_probes(content, probes),
+  )
+}
+
+///|
+/// simulate 子命令的 JSON：findings 只含模拟诊断（SIM-*），
+/// simulation 含全部探针（含自定义）。与文本版口径一致。
+pub fn format_json_simulation(
+  content : String,
+  probes : Array[Probe],
+) -> String {
+  format_json_parts(
+    check_simulation_probes(content, probes),
+    simulate_with_probes(content, probes),
+  )
+}
+
+///|
+/// JSON 报告拼装：findings + simulation（调用方算好传入，避免重复体检）。
+pub fn format_json_parts(
+  findings : Array[Finding],
+  results : Array[SimResult],
+) -> String {
   let mut out = "{\"findings\":["
   let mut first = true
   for item in findings {
@@ -152,7 +218,7 @@ pub fn format_json_full(content : String) -> String {
   }
   out += "],\"simulation\":["
   first = true
-  for result in simulate_all(content) {
+  for result in results {
     if !first {
       out += ","
     }
@@ -167,6 +233,8 @@ pub fn format_json_full(content : String) -> String {
       json_escape(result.policy) +
       "\",\"policy_class\":\"" +
       result.policy_class +
+      "\",\"policy_note\":\"" +
+      json_escape(result.policy_note) +
       "\",\"hit_line\":" +
       result.hit_no.to_string() +
       ",\"hit_rule\":\"" +

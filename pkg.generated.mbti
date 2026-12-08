@@ -1,0 +1,188 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "xu02dev/moonbit-config-doctor"
+
+import {
+  "moonbitlang/core/hashmap",
+}
+
+// Values
+pub fn builtin_probes() -> Array[Probe]
+
+pub fn check_config(String) -> Array[Finding]
+
+pub fn check_config_probes(String, Array[Probe]) -> Array[Finding]
+
+pub fn check_dns_servers(Array[ConfigLine]) -> Array[Finding]
+
+pub fn check_domestic_cdn(Array[ConfigLine]) -> Array[Finding]
+
+pub fn check_final(Array[ConfigLine]) -> Array[Finding]
+
+pub fn check_geoip(Array[ConfigLine]) -> Array[Finding]
+
+pub fn check_ipv6(Array[ConfigLine]) -> Array[Finding]
+
+pub fn check_pcdn(Array[ConfigLine]) -> Array[Finding]
+
+pub fn check_ruleset_order(Array[ConfigLine]) -> Array[Finding]
+
+pub fn check_simulation(String) -> Array[Finding]
+
+pub fn check_simulation_probes(String, Array[Probe]) -> Array[Finding]
+
+pub fn check_stun_domain(Array[ConfigLine]) -> Array[Finding]
+
+pub fn check_stun_ports(Array[ConfigLine]) -> Array[Finding]
+
+pub fn check_stun_response(Array[ConfigLine]) -> Array[Finding]
+
+pub fn cidr_match(String, String) -> Bool
+
+pub fn classify_policy(String, Array[ProxyGroup], Array[ProxyNode]) -> (String, String, Bool)
+
+pub fn classify_with(PolicyClassifier, String) -> (String, String, Bool)
+
+pub fn compute_shadowers(Array[Rule]) -> Array[Int32]
+
+pub fn effective_shadower(Array[Int32], Int32) -> Int32
+
+pub fn find_line(Array[ConfigLine], Array[String]) -> Int32
+
+pub fn finding(String, String, Int32, String, String) -> Finding
+
+pub fn first_final_index(Array[Rule]) -> Int32
+
+pub fn format_json(Array[Finding]) -> String
+
+pub fn format_json_full(String) -> String
+
+pub fn format_json_full_probes(String, Array[Probe]) -> String
+
+pub fn format_json_parts(Array[Finding], Array[SimResult]) -> String
+
+pub fn format_json_simulation(String, Array[Probe]) -> String
+
+pub fn format_report(Array[Finding], String) -> String
+
+pub fn format_report_full(String, String) -> String
+
+pub fn format_report_full_probes(String, String, Array[Probe]) -> String
+
+pub fn format_simulation(Array[SimResult]) -> String
+
+pub fn has(ConfigLine, String) -> Bool
+
+pub fn key_of(ConfigLine) -> String
+
+pub fn parse_lines(String) -> Array[ConfigLine]
+
+pub fn parse_proxy_groups(Array[ConfigLine]) -> Array[ProxyGroup]
+
+pub fn parse_proxy_nodes(Array[ConfigLine]) -> Array[ProxyNode]
+
+pub fn parse_rules(Array[ConfigLine]) -> Array[Rule]
+
+pub fn policy_class(String) -> String
+
+pub fn policy_classifier(Array[ProxyGroup], Array[ProxyNode]) -> PolicyClassifier
+
+pub fn rule_covers_class(Array[Rule], Array[Int32], Int32, PolicyClassifier, String) -> Bool
+
+pub fn rule_deterministic(Rule) -> Bool
+
+pub fn rule_reachable_at(Array[Int32], Int32) -> Bool
+
+pub fn simulate_all(String) -> Array[SimResult]
+
+pub fn simulate_probe(Array[Rule], Array[ProxyGroup], Array[ProxyNode], Probe) -> SimResult
+
+pub fn simulate_probe_with(Array[Rule], PolicyClassifier, Probe) -> SimResult
+
+pub fn simulate_with_probes(String, Array[Probe]) -> Array[SimResult]
+
+pub fn unknown_option(Rule) -> String
+
+pub fn value_of(ConfigLine, String) -> String
+
+pub fn wildcard_match(String, String) -> Bool
+
+// Errors
+
+// Types and methods
+pub struct ConfigLine {
+  no : Int32
+  section : String
+  text : String
+  lower : String
+}
+
+pub struct Finding {
+  code : String
+  level : String
+  line : Int32
+  message : String
+  fix : String
+}
+
+pub struct PolicyClassifier {
+  groups : Array[ProxyGroup]
+  nodes : Array[ProxyNode]
+  group_index : @hashmap.HashMap[String, Int32]
+  node_index : @hashmap.HashMap[String, Int32]
+  group_count : @hashmap.HashMap[String, Int32]
+  node_count : @hashmap.HashMap[String, Int32]
+  cache : @hashmap.HashMap[String, (String, String, Bool)]
+  visiting : @hashmap.HashMap[String, Bool]
+}
+
+pub struct Probe {
+  domain : String
+  expect : String
+  label : String
+  protocol : String
+  port : Int32
+}
+
+pub struct ProxyGroup {
+  name : String
+  kind : String
+  members : Array[String]
+  has_dynamic_members : Bool
+  no : Int32
+  raw : String
+}
+
+pub struct ProxyNode {
+  name : String
+  kind : String
+  no : Int32
+}
+
+pub struct Rule {
+  no : Int32
+  raw : String
+  kind : String
+  pattern : String
+  policy : String
+  options : Array[String]
+  format_problem : String
+}
+
+pub struct SimResult {
+  domain : String
+  expect : String
+  label : String
+  hit_no : Int32
+  hit_raw : String
+  policy : String
+  policy_class : String
+  policy_note : String
+  policy_undefined : Bool
+  uncertain_no : Int32
+  uncertain_raw : String
+  uncertain_kind : String
+}
+
+// Type aliases
+
+// Traits
