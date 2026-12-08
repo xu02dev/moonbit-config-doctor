@@ -34,15 +34,48 @@ pub fn finding(
 }
 
 ///|
+/// 剥行尾注释：` # ...` / ` ; ...` / ` // ...`（注释符前有空格）。
+/// URL 里的 `#`、节点密码里紧贴的 `#` 前面没空格，不会被误剥。
+fn strip_trailing_comment(text : String) -> String {
+  let chars : Array[Char] = []
+  for c in text {
+    chars.push(c)
+  }
+  let mut i = 1
+  while i < chars.length() {
+    let prev = chars[i - 1]
+    if (prev == ' ' || prev == '\t') && (chars[i] == '#' || chars[i] == ';') {
+      return text[:i - 1].to_owned().trim().to_owned()
+    }
+    if (prev == ' ' || prev == '\t') &&
+      chars[i] == '/' &&
+      i + 1 < chars.length() &&
+      chars[i + 1] == '/' {
+      return text[:i - 1].to_owned().trim().to_owned()
+    }
+    i += 1
+  }
+  text
+}
+
+///|
 /// 把整份配置拆成带行号和段落名的行。段落名统一小写，如 general / rule。
+/// 处理文件头 BOM、整行注释（# / ; / //）、行尾注释，段落头可带行尾注释。
 pub fn parse_lines(content : String) -> Array[ConfigLine] {
   let lines : Array[ConfigLine] = []
   let mut section = ""
   let mut no = 0
   for raw in content.split("\n") {
     no += 1
-    let text = raw.to_owned().trim().to_owned()
-    if text.is_empty() || text.has_prefix("#") || text.has_prefix(";") {
+    let mut text = raw.to_owned().trim().to_owned()
+    if no == 1 && text.has_prefix("\u{feff}") {
+      text = text[1:].to_owned().trim().to_owned()
+    }
+    text = strip_trailing_comment(text)
+    if text.is_empty() ||
+      text.has_prefix("#") ||
+      text.has_prefix(";") ||
+      text.has_prefix("//") {
       continue
     }
     if text.has_prefix("[") && text.has_suffix("]") {
@@ -83,9 +116,20 @@ pub fn find_line(lines : Array[ConfigLine], needles : Array[String]) -> Int32 {
 }
 
 ///|
-/// 取 `key = value` 形式行的 value 部分（小写、去空格），不是该形式返回空串。
+/// 取 `key = value` 形式行的 key 部分（小写、去空格），不是该形式返回空串。
+/// 精确匹配 key：`ipv6-vif` 不是 `ipv6`，`reject-svcb` 不是 `svcb`。
+pub fn key_of(line : ConfigLine) -> String {
+  match line.lower.split_once("=") {
+    Some((key, _)) => key.to_owned().trim().to_owned()
+    None => ""
+  }
+}
+
+///|
+/// 取 `key = value` 形式行的 value 部分（小写、去空格）；key 必须精确
+/// 相等（`ipv6-vif = true` 不会冒充 `ipv6 = true`），否则返回空串。
 pub fn value_of(line : ConfigLine, key : String) -> String {
-  if !line.lower.has_prefix(key) {
+  if key_of(line) != key {
     return ""
   }
   match line.lower.split_once("=") {
