@@ -14,6 +14,16 @@ pub fn check_ruleset_order(lines : Array[ConfigLine]) -> Array[Finding] {
   let nodes = parse_proxy_nodes(lines)
   let classifier = policy_classifier(groups, nodes)
   let shadowers = compute_shadowers(rules)
+  check_ruleset_order_ctx(rules, classifier, shadowers)
+}
+
+///|
+/// 同 check_ruleset_order，复用已解析规则/归类器/遮蔽索引。
+pub fn check_ruleset_order_ctx(
+  rules : Array[Rule],
+  classifier : PolicyClassifier,
+  shadowers : Array[Int32],
+) -> Array[Finding] {
   let mut global_at = -1
   let mut china_at = -1
   let mut i = 0
@@ -75,25 +85,46 @@ pub fn check_ruleset_order(lines : Array[ConfigLine]) -> Array[Finding] {
 
 ///|
 /// RTE-02 字节系国内大流量 CDN（zjcdn/bytecdn，仅查这两个）没有显式
-/// 直连规则。要求 DOMAIN-SUFFIX 覆盖（裸域 DOMAIN 只匹配单个主机名，
-/// 不覆盖 CDN 子域，不算数）；规则须有效覆盖 DIRECT（可达，或被
-/// DIRECT 规则遮蔽）。降级为提示：China 规则集可能已收录直连，
-/// 缺显式规则不等于确定误走代理，需结合模拟表/实测确认。
+/// 直连规则。覆盖方式：DOMAIN-SUFFIX 后缀覆盖、DOMAIN-KEYWORD 关键词
+/// 是 CDN 域名子串、DOMAIN-WILDCARD 通配覆盖子域（裸域 DOMAIN 只匹配
+/// 单个主机名，不覆盖 CDN 子域，不算数）；规则须有效覆盖 DIRECT
+/// （可达，或被 DIRECT 规则遮蔽）。降级为提示：China 规则集可能已
+/// 收录直连，缺显式规则不等于确定误走代理，需结合模拟表/实测确认。
 pub fn check_domestic_cdn(lines : Array[ConfigLine]) -> Array[Finding] {
   let rules = parse_rules(lines)
   let groups = parse_proxy_groups(lines)
   let nodes = parse_proxy_nodes(lines)
   let classifier = policy_classifier(groups, nodes)
   let shadowers = compute_shadowers(rules)
+  check_domestic_cdn_ctx(rules, classifier, shadowers)
+}
+
+///|
+/// 同 check_domestic_cdn，复用已解析规则/归类器/遮蔽索引。
+pub fn check_domestic_cdn_ctx(
+  rules : Array[Rule],
+  classifier : PolicyClassifier,
+  shadowers : Array[Int32],
+) -> Array[Finding] {
   let findings : Array[Finding] = []
   for cdn in ["zjcdn.com", "bytecdn.cn"] {
     let mut covered = false
     let mut i = 0
     while i < rules.length() && !covered {
       let pattern = normalize_domain_pattern(rules[i].pattern.to_lower())
-      if rules[i].kind == "DOMAIN-SUFFIX" &&
-        !pattern.is_empty() &&
-        (pattern == cdn || cdn.has_suffix("." + pattern)) &&
+      let covers_cdn = !pattern.is_empty() &&
+        (
+          (
+            rules[i].kind == "DOMAIN-SUFFIX" &&
+            (pattern == cdn || cdn.has_suffix("." + pattern))
+          ) ||
+          (rules[i].kind == "DOMAIN-KEYWORD" && cdn.contains(pattern)) ||
+          (
+            rules[i].kind == "DOMAIN-WILDCARD" &&
+            (pattern == "*." + cdn || wildcard_match(pattern, "x." + cdn))
+          )
+        )
+      if covers_cdn &&
         rule_covers_class(rules, shadowers, i, classifier, "DIRECT") {
         covered = true
       }
@@ -128,6 +159,16 @@ pub fn check_pcdn(lines : Array[ConfigLine]) -> Array[Finding] {
   let nodes = parse_proxy_nodes(lines)
   let classifier = policy_classifier(groups, nodes)
   let shadowers = compute_shadowers(rules)
+  check_pcdn_ctx(rules, classifier, shadowers)
+}
+
+///|
+/// 同 check_pcdn，复用已解析规则/归类器/遮蔽索引。
+pub fn check_pcdn_ctx(
+  rules : Array[Rule],
+  classifier : PolicyClassifier,
+  shadowers : Array[Int32],
+) -> Array[Finding] {
   let findings : Array[Finding] = []
   let mut i = 0
   while i < rules.length() {
@@ -141,12 +182,17 @@ pub fn check_pcdn(lines : Array[ConfigLine]) -> Array[Finding] {
       rule_reachable_at(shadowers, i) &&
       rule.pattern.to_lower().contains("pcdn") &&
       classify_with(classifier, rule.policy).0 != "REJECT" {
+      let unknown = classify_with(classifier, rule.policy).0 == "UNKNOWN"
       findings.push(
         finding(
           "RTE-03",
           "提示",
           rule.no,
-          "PCDN 相关域名规则策略不是 REJECT，可能占用上行带宽",
+          if unknown {
+            "PCDN 相关域名规则策略静态未知，不能确认已拒绝，可能占用上行带宽"
+          } else {
+            "PCDN 相关域名规则策略不是 REJECT，可能占用上行带宽"
+          },
           "把该规则策略改成 REJECT",
         ),
       )
@@ -165,6 +211,15 @@ pub fn check_final(lines : Array[ConfigLine]) -> Array[Finding] {
   let groups = parse_proxy_groups(lines)
   let nodes = parse_proxy_nodes(lines)
   let classifier = policy_classifier(groups, nodes)
+  check_final_ctx(rules, classifier)
+}
+
+///|
+/// 同 check_final，复用已解析规则/归类器。
+pub fn check_final_ctx(
+  rules : Array[Rule],
+  classifier : PolicyClassifier,
+) -> Array[Finding] {
   let final_at = first_final_index(rules)
   if final_at >= 0 {
     let rule = rules[final_at]
@@ -178,7 +233,7 @@ pub fn check_final(lines : Array[ConfigLine]) -> Array[Finding] {
           "FINAL 兜底实际为直连（" +
           note +
           "），未命中的国外流量会直连",
-          "改成 FINAL,Proxy（纯代理组），让兜底流量走代理",
+          "改成 FINAL,<你的纯代理组名>，让兜底流量走代理",
         ),
       ]
     } else if class == "UNKNOWN" {
@@ -205,7 +260,7 @@ pub fn check_final(lines : Array[ConfigLine]) -> Array[Finding] {
           "提示",
           rule.no,
           "FINAL 规则格式可疑或带未知参数，兜底判定未知，未命中流量行为不可控",
-          "把 FINAL 改成 FINAL,Proxy（纯代理组）并放在最后一行",
+          "把 FINAL 改成 FINAL,<你的纯代理组名> 并放在最后一行",
         ),
       ]
     }
@@ -213,7 +268,7 @@ pub fn check_final(lines : Array[ConfigLine]) -> Array[Finding] {
   [
     finding(
       "RTE-04", "提示", 0, "没有 FINAL 兜底规则，未命中任何规则的流量行为不可控",
-      "在 [Rule] 最后加 FINAL,Proxy（或你的纯代理组名）",
+      "在 [Rule] 最后加 FINAL,<你的纯代理组名>",
     ),
   ]
 }

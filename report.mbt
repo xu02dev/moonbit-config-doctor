@@ -14,23 +14,40 @@ pub fn check_config_probes(
   content : String,
   probes : Array[Probe],
 ) -> Array[Finding] {
+  // 整份体检只解析一遍：规则/组/节点/归类器/遮蔽索引各算一次，
+  // 各检查共用（此前每项检查各自重解析，万行配置重复计算近十遍）。
   let lines = parse_lines(content)
+  let rules = parse_rules(lines)
+  let groups = parse_proxy_groups(lines)
+  let nodes = parse_proxy_nodes(lines)
+  let classifier = policy_classifier(groups, nodes)
+  let shadowers = compute_shadowers(rules)
   let all : Array[Finding] = []
   all.append(check_dns_servers(lines))
-  all.append(check_geoip(lines))
+  all.append(check_geoip_ctx(rules, shadowers))
   all.append(check_ipv6(lines))
-  all.append(check_stun_domain(lines))
-  all.append(check_stun_ports(lines))
+  all.append(check_stun_domain_ctx(rules, classifier, shadowers))
+  all.append(check_stun_ports_ctx(rules, classifier, shadowers))
   all.append(check_stun_response(lines))
-  all.append(check_ruleset_order(lines))
-  all.append(check_domestic_cdn(lines))
-  all.append(check_pcdn(lines))
-  all.append(check_final(lines))
-  all.append(check_simulation_probes(content, probes))
+  all.append(check_ruleset_order_ctx(rules, classifier, shadowers))
+  all.append(check_domestic_cdn_ctx(rules, classifier, shadowers))
+  all.append(check_pcdn_ctx(rules, classifier, shadowers))
+  all.append(check_final_ctx(rules, classifier))
+  all.append(
+    check_simulation_ctx(
+      lines, rules, groups, nodes, classifier, shadowers, probes,
+    ),
+  )
   let sorted : Array[Finding] = []
+  // 格式守卫 CFG-01 置顶：输入格式不对时先说清，其余结论才有上下文
+  for item in all {
+    if item.code == "CFG-01" {
+      sorted.push(item)
+    }
+  }
   for level in ["严重", "警告", "提示"] {
     for item in all {
-      if item.level == level {
+      if item.level == level && item.code != "CFG-01" {
         sorted.push(item)
       }
     }
@@ -54,7 +71,7 @@ fn count_level(findings : Array[Finding], level : String) -> Int32 {
 pub fn format_report(findings : Array[Finding], source_name : String) -> String {
   let mut out = "Config Doctor 体检报告：" + source_name + "\n"
   if findings.is_empty() {
-    out += "✅ 没发现问题。\n"
+    out += "✅ 没发现静态问题（不保证实际出口无泄漏，是否真漏需实测，见 README「能力边界与证据链」）。\n"
   } else {
     out += "共 " +
       findings.length().to_string() +
@@ -112,6 +129,18 @@ pub fn format_report_full_probes(
 
 ///|
 fn json_escape(s : String) -> String {
+  // 快路径：无需要转义的字符时原样返回。逐字拼接对长字符串是
+  // 平方级（大策略组的归类说明曾让 JSON 输出慢到分钟级）。
+  let mut needs_escape = false
+  for c in s {
+    if c == '"' || c == '\\' || c < ' ' {
+      needs_escape = true
+      break
+    }
+  }
+  if !needs_escape {
+    return s
+  }
   let hex = "0123456789abcdef"
   let mut out = ""
   for c in s {

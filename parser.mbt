@@ -65,7 +65,11 @@ pub fn parse_lines(content : String) -> Array[ConfigLine] {
   let lines : Array[ConfigLine] = []
   let mut section = ""
   let mut no = 0
-  for raw in content.split("\n") {
+  // 统一换行：CRLF 和老式 CR 单独换行都认
+  let normalized = content
+    .replace(old="\r\n", new="\n")
+    .replace(old="\r", new="\n")
+  for raw in normalized.split("\n") {
     no += 1
     let mut text = raw.to_owned().trim().to_owned()
     if no == 1 && text.has_prefix("\u{feff}") {
@@ -135,5 +139,28 @@ pub fn value_of(line : ConfigLine, key : String) -> String {
   match line.lower.split_once("=") {
     Some((_, value)) => value.to_owned().trim().to_owned()
     None => ""
+  }
+}
+
+///|
+/// 格式守卫：没有 [Rule] 段（或段内无有效行）时明确报 CFG-01，
+/// 避免把 Clash YAML、空文件、乱码当成有效分流配置给出误导性结论。
+/// 本工具只支持 Shadowrocket .conf 为主、Surge 语法子集。
+pub fn check_config_format(lines : Array[ConfigLine]) -> Array[Finding] {
+  let mut has_rule = false
+  for line in lines {
+    if line.section == "rule" {
+      has_rule = true
+    }
+  }
+  if has_rule {
+    []
+  } else {
+    [
+      finding(
+        "CFG-01", "严重", 0, "没有找到 [Rule] 段：这可能不是 Shadowrocket/Surge 风格 .conf 配置（Clash YAML、空文件或其它格式不在支持范围），以下结论不适用于这份输入",
+        "确认文件是 Shadowrocket .conf（或 Surge 语法子集）且包含 [Rule] 段；Clash YAML 请先转换格式再检查",
+      ),
+    ]
   }
 }

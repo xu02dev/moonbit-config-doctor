@@ -93,6 +93,10 @@ pub struct SimResult {
   policy_class : String
   policy_note : String
   policy_undefined : Bool
+  /// policy_class 为 UNKNOWN 时的原因类别：definition（类型乱写/重复定义/
+  /// 成环，定义层 SIM-11/12 已报）/ mixed（混合选择/动态成员，报 SIM-07）；
+  /// 非 UNKNOWN 时为空串。
+  policy_unknown_kind : String
   uncertain_no : Int32
   uncertain_raw : String
   uncertain_kind : String
@@ -284,9 +288,15 @@ fn ipv6_cidr_ok(pattern : String) -> Bool {
       i += 1
     }
   }
-  if double_colons > 1 {
+  if double_colons > 1 || addr.contains(":::") {
     return false
   }
+  // 单个前导/尾随冒号不合法（:: 除外）
+  if (addr.has_prefix(":") && !addr.has_prefix("::")) ||
+    (addr.has_suffix(":") && !addr.has_suffix("::")) {
+    return false
+  }
+  let mut explicit = 0
   for group in addr.split(":") {
     let g = group.to_owned()
     if g.is_empty() {
@@ -296,6 +306,7 @@ fn ipv6_cidr_ok(pattern : String) -> Bool {
       if parse_ipv4(g) < 0L {
         return false
       }
+      explicit += 2
       continue
     }
     if g.length() > 4 {
@@ -309,8 +320,14 @@ fn ipv6_cidr_ok(pattern : String) -> Bool {
         return false
       }
     }
+    explicit += 1
   }
-  true
+  // 无 :: 必须恰好 8 组；有 :: 显式组至多 7（:: 至少压缩一组）
+  if double_colons == 1 {
+    explicit <= 7
+  } else {
+    explicit == 8
+  }
 }
 
 ///|
@@ -357,7 +374,17 @@ fn rule_format_problem_of(
       } else {
         "IP-CIDR6 写法不合法（应如 2001:db8::/32）"
       }
-    "DOMAIN" | "DOMAIN-SUFFIX" | "DOMAIN-KEYWORD" | "DOMAIN-WILDCARD" =>
+    "DOMAIN" | "DOMAIN-SUFFIX" =>
+      if pattern.contains(" ") || pattern.contains("/") {
+        "域名模式含空格或 /，写法可疑"
+      } else if pattern.contains("*") {
+        "域名模式含 *，通配匹配请用 DOMAIN-WILDCARD"
+      } else if normalize_domain_pattern(pattern.to_lower()).is_empty() {
+        "域名模式为空或只有点"
+      } else {
+        ""
+      }
+    "DOMAIN-KEYWORD" | "DOMAIN-WILDCARD" =>
       if pattern.contains(" ") || pattern.contains("/") {
         "域名模式含空格或 /，写法可疑"
       } else {
@@ -594,7 +621,8 @@ fn is_known_group_kind(kind : String) -> Bool {
     | "smart"
     | "relay"
     | "subnet"
-    | "ssid" => true
+    | "ssid"
+    | "external" => true
     _ => false
   }
 }
@@ -609,6 +637,7 @@ fn is_known_node_kind(kind : String) -> Bool {
     | "reject-no-drop"
     | "reject-tinygif"
     | "ss"
+    | "ssr"
     | "shadowsocks"
     | "vmess"
     | "vless"
@@ -652,7 +681,7 @@ pub struct PolicyClassifier {
   node_index : @hashmap.HashMap[String, Int32]
   group_count : @hashmap.HashMap[String, Int32]
   node_count : @hashmap.HashMap[String, Int32]
-  cache : @hashmap.HashMap[String, (String, String, Bool)]
+  cache : @hashmap.HashMap[String, (String, String, Bool, String)]
   visiting : @hashmap.HashMap[String, Bool]
 }
 
@@ -712,184 +741,175 @@ pub fn classify_with(
   classifier : PolicyClassifier,
   policy : String,
 ) -> (String, String, Bool) {
-  let (class, note, undefined, _) = classify_inner(classifier, policy)
+  let (class, note, undefined, _, _) = classify_inner(classifier, policy)
   (class, note, undefined)
 }
 
 ///|
-/// 内部归类，多返回一个「可缓存」标记：子树里出现成环时不可缓存。
-fn classify_inner(
+/// 同 classify_with，多返回 UNKNOWN 的原因类别（definition/mixed，见
+/// SimResult.policy_unknown_kind），诊断层据此决定报 SIM-07 还是
+/// 交给定义层 SIM-11/12，不靠文案子串猜。
+pub fn classify_with_kind(
   classifier : PolicyClassifier,
   policy : String,
-) -> (String, String, Bool, Bool) {
+) -> (String, String, Bool, String) {
+  let (class, note, undefined, _, kind) = classify_inner(classifier, policy)
+  (class, note, undefined, kind)
+}
+
+///|
+/// 归类迭代栈帧：一个正在展开成员的策略组及聚合状态。
+struct ClassifyFrame {
+  policy : String
+  group : ProxyGroup
+  next : Int32
+  all_direct : Bool
+  all_proxy : Bool
+  all_reject : Bool
+  any_undefined : Bool
+  any_unknown : Bool
+  any_definition_unknown : Bool
+  cacheable : Bool
+}
+
+///|
+/// 叶子归类：不需要展开成员就能定的情形（DIRECT/REJECT/缓存/成环/
+/// 重复定义/类型乱写/动态成员/空组/节点/未定义）返回 Some(结果)；
+/// 需要展开成员的策略组返回 None 并把组放进展开槽。
+/// 结果五元组：(类别, 说明, 是否未定义, 可缓存, UNKNOWN 原因类别)。
+fn classify_leaf(
+  classifier : PolicyClassifier,
+  policy : String,
+) -> ((String, String, Bool, Bool, String)?, ProxyGroup?) {
   let upper = policy.to_upper()
   if upper.is_empty() {
-    return ("UNKNOWN", "规则没有写策略，无法判定", true, true)
+    return (
+      Some(
+        ("UNKNOWN", "规则没有写策略，无法判定", true, true, "mixed"),
+      ),
+      None,
+    )
   }
   if upper == "DIRECT" {
-    return ("DIRECT", "策略 DIRECT，直连", false, true)
+    return (Some(("DIRECT", "策略 DIRECT，直连", false, true, "")), None)
   }
   if is_reject_policy(upper) {
-    return ("REJECT", "策略 " + policy + "，拒绝", false, true)
+    return (
+      Some(("REJECT", "策略 " + policy + "，拒绝", false, true, "")),
+      None,
+    )
   }
   match classifier.cache.get(policy) {
-    Some((class, note, undefined)) => return (class, note, undefined, true)
+    Some((class, note, undefined, kind)) =>
+      return (Some((class, note, undefined, true, kind)), None)
     None => ()
   }
   if classifier.visiting.get_or_default(policy, false) {
     return (
-      "UNKNOWN",
-      "策略组 " + policy + " 引用成环，无法静态判定",
-      false,
-      false,
+      Some(
+        (
+          "UNKNOWN",
+          "策略组 " + policy + " 引用成环，无法静态判定",
+          false,
+          false,
+          "definition",
+        ),
+      ),
+      None,
     )
   }
   let group_at = classifier.group_index.get(policy)
   let node_at = classifier.node_index.get(policy)
-  let result : (String, String, Bool, Bool) = match (group_at, node_at) {
+  match (group_at, node_at) {
     (Some(_), Some(_)) =>
       (
-        "UNKNOWN",
-        "策略 " +
-        policy +
-        " 同时定义为策略组和节点，同名重复定义，无法判定用哪一份",
-        false,
-        true,
+        Some(
+          (
+            "UNKNOWN",
+            "策略 " +
+            policy +
+            " 同时定义为策略组和节点，同名重复定义，无法判定用哪一份",
+            false,
+            true,
+            "definition",
+          ),
+        ),
+        None,
       )
     (Some(gi), None) => {
       let group = classifier.groups[gi]
       if classifier.group_count.get_or_default(policy, 0) > 1 {
         (
-          "UNKNOWN",
-          "策略组 " +
-          policy +
-          " 重复定义了多次，无法判定 App 用哪一份",
-          false,
-          true,
+          Some(
+            (
+              "UNKNOWN",
+              "策略组 " +
+              policy +
+              " 重复定义了多次，无法判定 App 用哪一份",
+              false,
+              true,
+              "definition",
+            ),
+          ),
+          None,
         )
       } else if !is_known_group_kind(group.kind) {
         (
-          "UNKNOWN",
-          "策略组 " +
-          policy +
-          "（第 " +
-          group.no.to_string() +
-          " 行）类型「" +
-          group.kind +
-          "」无法识别（应为 select/url-test/fallback/load-balance 等），无法判定",
-          false,
-          true,
+          Some(
+            (
+              "UNKNOWN",
+              "策略组 " +
+              policy +
+              "（第 " +
+              group.no.to_string() +
+              " 行）类型「" +
+              group.kind +
+              "」无法识别（应为 select/url-test/fallback/load-balance 等），无法判定",
+              false,
+              true,
+              "definition",
+            ),
+          ),
+          None,
         )
       } else if group.has_dynamic_members {
         (
-          "UNKNOWN",
-          "策略组 " +
-          policy +
-          "（第 " +
-          group.no.to_string() +
-          " 行）成员由 policy-path/include-all-proxies/include-other-group " +
-          "等动态注入，静态列不全，结果未知",
-          false,
-          true,
+          Some(
+            (
+              "UNKNOWN",
+              "策略组 " +
+              policy +
+              "（第 " +
+              group.no.to_string() +
+              " 行）成员由 policy-path/include-all-proxies/include-other-group " +
+              "等动态注入，静态列不全，结果未知",
+              false,
+              true,
+              "mixed",
+            ),
+          ),
+          None,
         )
       } else if group.members.is_empty() {
         (
-          "UNKNOWN",
-          "策略组 " + policy + " 没有列出成员，无法静态判定",
-          false,
-          true,
+          Some(
+            (
+              "UNKNOWN",
+              "策略组 " + policy + " 没有列出成员，无法静态判定",
+              false,
+              true,
+              "mixed",
+            ),
+          ),
+          None,
         )
       } else {
-        classifier.visiting[policy] = true
-        let mut all_direct = true
-        let mut all_proxy = true
-        let mut all_reject = true
-        let mut any_undefined = false
-        let mut cacheable = true
-        let mut member_names = ""
-        for member_name in group.members {
-          if !member_names.is_empty() {
-            member_names += "、"
-          }
-          member_names += member_name
-          let (member_class, _, member_undefined, member_cacheable) = classify_inner(
-            classifier, member_name,
-          )
-          if member_class != "DIRECT" {
-            all_direct = false
-          }
-          if member_class != "PROXY" {
-            all_proxy = false
-          }
-          if member_class != "REJECT" {
-            all_reject = false
-          }
-          if member_undefined {
-            any_undefined = true
-          }
-          if !member_cacheable {
-            cacheable = false
-          }
-        }
-        classifier.visiting.remove(policy)
-        let where_ = "策略组 " +
-          policy +
-          "（第 " +
-          group.no.to_string() +
-          " 行，成员：" +
-          member_names +
-          "）"
-        if any_undefined {
-          (
-            "UNKNOWN",
-            where_ +
-            "有成员未在 [Proxy]/[Proxy Group] 定义（拼写错误？），" +
-            "整组无法判定，不当代理",
-            true,
-            cacheable,
-          )
-        } else if all_direct {
-          (
-            "DIRECT",
-            where_ + "只含 DIRECT，实际为直连",
-            false,
-            cacheable,
-          )
-        } else if all_proxy {
-          (
-            "PROXY",
-            where_ + "只含代理节点，实际走代理",
-            false,
-            cacheable,
-          )
-        } else if all_reject {
-          (
-            "REJECT",
-            where_ + "只含 REJECT，实际为拒绝",
-            false,
-            cacheable,
-          )
-        } else {
-          let how = if group.kind == "select" {
-            "取决于当前手动选择（select）"
-          } else {
-            "取决于自动选择结果（" + group.kind + "）"
-          }
-          (
-            "UNKNOWN",
-            where_ +
-            "混合了直连/代理等成员，" +
-            how +
-            "，静态无法判定",
-            false,
-            cacheable,
-          )
-        }
+        (None, Some(group))
       }
     }
     (None, Some(ni)) => {
       let node = classifier.nodes[ni]
-      if classifier.node_count.get_or_default(policy, 0) > 1 {
+      let result = if classifier.node_count.get_or_default(policy, 0) > 1 {
         (
           "UNKNOWN",
           "节点 " +
@@ -897,6 +917,7 @@ fn classify_inner(
           " 重复定义了多次，无法判定 App 用哪一份",
           false,
           true,
+          "definition",
         )
       } else if !is_known_node_kind(node.kind) {
         (
@@ -910,15 +931,23 @@ fn classify_inner(
           "」无法识别，无法判定",
           false,
           true,
+          "definition",
         )
       } else if node.kind == "direct" {
-        ("DIRECT", "节点 " + policy + " 类型 direct，直连", false, true)
+        (
+          "DIRECT",
+          "节点 " + policy + " 类型 direct，直连",
+          false,
+          true,
+          "",
+        )
       } else if is_reject_policy(node.kind.to_upper()) {
         (
           "REJECT",
           "节点 " + policy + " 类型 " + node.kind + "，拒绝",
           false,
           true,
+          "",
         )
       } else {
         (
@@ -926,24 +955,204 @@ fn classify_inner(
           "节点 " + policy + " 类型 " + node.kind + "，走代理",
           false,
           true,
+          "",
         )
       }
+      (Some(result), None)
     }
     (None, None) =>
       (
-        "UNKNOWN",
-        "策略 " +
-        policy +
-        " 未在 [Proxy]/[Proxy Group] 中定义（拼写错误或引用了" +
-        "不存在的组），真实 App 行为不可控",
-        true,
-        true,
+        Some(
+          (
+            "UNKNOWN",
+            "策略 " +
+            policy +
+            " 未在 [Proxy]/[Proxy Group] 中定义（拼写错误或引用了" +
+            "不存在的组），真实 App 行为不可控",
+            true,
+            true,
+            "mixed",
+          ),
+        ),
+        None,
       )
   }
-  if result.3 {
-    classifier.cache[policy] = (result.0, result.1, result.2)
+}
+
+///|
+/// 内部归类：显式栈迭代展开策略组成员，不递归——嵌套组再深也不爆栈
+/// （递归版在约 8 万层嵌套时段错误）。多返回「可缓存」标记：子树里
+/// 出现成环时不可缓存；和 UNKNOWN 原因类别（definition/mixed）。
+fn classify_inner(
+  classifier : PolicyClassifier,
+  policy : String,
+) -> (String, String, Bool, Bool, String) {
+  let stack : Array[ClassifyFrame] = []
+  let mut current = policy
+  let mut delivered : (String, String, Bool, Bool, String)? = None
+  while true {
+    match delivered {
+      None => {
+        let (leaf, expand) = classify_leaf(classifier, current)
+        match (leaf, expand) {
+          (Some(result), _) => {
+            if result.3 {
+              classifier.cache[current] = (
+                result.0,
+                result.1,
+                result.2,
+                result.4,
+              )
+            }
+            delivered = Some(result)
+          }
+          (None, Some(group)) => {
+            classifier.visiting[current] = true
+            stack.push({
+              policy: current,
+              group,
+              next: 1,
+              all_direct: true,
+              all_proxy: true,
+              all_reject: true,
+              any_undefined: false,
+              any_unknown: false,
+              any_definition_unknown: false,
+              cacheable: true,
+            })
+            current = group.members[0]
+          }
+          (None, None) =>
+            delivered = Some(("UNKNOWN", "无法判定", false, true, "mixed"))
+        }
+      }
+      Some(result) => {
+        if stack.is_empty() {
+          if result.3 {
+            classifier.cache[policy] = (result.0, result.1, result.2, result.4)
+          }
+          return result
+        }
+        let frame = stack[stack.length() - 1]
+        ignore(stack.pop())
+        let (member_class, _, member_undefined, member_cacheable, member_kind) = result
+        let updated : ClassifyFrame = {
+          policy: frame.policy,
+          group: frame.group,
+          next: frame.next,
+          all_direct: frame.all_direct && member_class == "DIRECT",
+          all_proxy: frame.all_proxy && member_class == "PROXY",
+          all_reject: frame.all_reject && member_class == "REJECT",
+          any_undefined: frame.any_undefined || member_undefined,
+          any_unknown: frame.any_unknown || member_class == "UNKNOWN",
+          any_definition_unknown: frame.any_definition_unknown ||
+          member_kind == "definition",
+          cacheable: frame.cacheable && member_cacheable,
+        }
+        if updated.next < updated.group.members.length() {
+          current = updated.group.members[updated.next]
+          stack.push({
+            policy: updated.policy,
+            group: updated.group,
+            next: updated.next + 1,
+            all_direct: updated.all_direct,
+            all_proxy: updated.all_proxy,
+            all_reject: updated.all_reject,
+            any_undefined: updated.any_undefined,
+            any_unknown: updated.any_unknown,
+            any_definition_unknown: updated.any_definition_unknown,
+            cacheable: updated.cacheable,
+          })
+          delivered = None
+        } else {
+          classifier.visiting.remove(updated.policy)
+          let group = updated.group
+          let where_ = "策略组 " +
+            updated.policy +
+            "（第 " +
+            group.no.to_string() +
+            " 行，成员：" +
+            join_names_cap(group.members, 10) +
+            "）"
+          let final_result = if updated.any_undefined {
+            (
+              "UNKNOWN",
+              where_ +
+              "有成员未在 [Proxy]/[Proxy Group] 定义（拼写错误？），" +
+              "整组无法判定，不当代理",
+              true,
+              updated.cacheable,
+              "mixed",
+            )
+          } else if updated.all_direct {
+            (
+              "DIRECT",
+              where_ + "只含 DIRECT，实际为直连",
+              false,
+              updated.cacheable,
+              "",
+            )
+          } else if updated.all_proxy {
+            (
+              "PROXY",
+              where_ + "只含代理节点，实际走代理",
+              false,
+              updated.cacheable,
+              "",
+            )
+          } else if updated.all_reject {
+            (
+              "REJECT",
+              where_ + "只含 REJECT，实际为拒绝",
+              false,
+              updated.cacheable,
+              "",
+            )
+          } else if updated.any_unknown {
+            (
+              "UNKNOWN",
+              where_ +
+              "成员含静态未知结果（引用成环/类型或重复定义问题/混合选择/" +
+              "动态成员等），静态无法判定",
+              false,
+              updated.cacheable,
+              if updated.any_definition_unknown {
+                "definition"
+              } else {
+                "mixed"
+              },
+            )
+          } else {
+            let how = if group.kind == "select" {
+              "取决于当前手动选择（select）"
+            } else {
+              "取决于自动选择结果（" + group.kind + "）"
+            }
+            (
+              "UNKNOWN",
+              where_ +
+              "混合了直连/代理等成员，" +
+              how +
+              "，静态无法判定",
+              false,
+              updated.cacheable,
+              "mixed",
+            )
+          }
+          if final_result.3 {
+            classifier.cache[updated.policy] = (
+              final_result.0,
+              final_result.1,
+              final_result.2,
+              final_result.4,
+            )
+          }
+          delivered = Some(final_result)
+        }
+      }
+    }
   }
-  result
+  ("UNKNOWN", "无法判定", false, true, "mixed")
 }
 
 ///|
@@ -1082,10 +1291,13 @@ fn has_no_resolve(rule : Rule) -> Bool {
 ///|
 /// 规则的未知参数（no-resolve 之外一律未知：extended-matching、
 /// pre-matching 会改变匹配语义，本地没建模；不认识的参数同理）。
+/// 唯一例外：FINAL 的 dns-failed（Surge）只决定 DNS 失败时的兜底
+/// 行为，不改变 FINAL 本身的首条命中判定，按已知参数处理。
 /// 返回第一个未知参数名，没有则空串。带未知参数的规则判未知。
 pub fn unknown_option(rule : Rule) -> String {
   for option in rule.options {
-    if option != "no-resolve" {
+    if option != "no-resolve" &&
+      !(rule.kind == "FINAL" && option == "dns-failed") {
       return option
     }
   }
@@ -1125,7 +1337,8 @@ fn uncertain_reason(rule : Rule) -> String {
     "PROTOCOL" =>
       "PROTOCOL," +
       rule.pattern +
-      " 不是 TCP/UDP，探针流量假设（TCP/443、STUN UDP/3478）判不了"
+      " 单独使用在 Shadowrocket 无效（只能嵌套在 AND/OR 逻辑规则里），" +
+      "Surge 可单独使用，静态无法确认当前 App 是否生效"
     _ => rule.kind + " 规则类型本地不建模"
   }
 }
@@ -1193,7 +1406,7 @@ fn rule_verdict(rule : Rule, probe : Probe) -> Bool? {
   if !rule.format_problem.is_empty() || !unknown_option(rule).is_empty() {
     return None
   }
-  let domain = probe.domain.to_lower()
+  let domain = normalize_domain_pattern(trim_part(probe.domain.to_lower()))
   let pattern = normalize_domain_pattern(rule.pattern.to_lower())
   match rule.kind {
     "DOMAIN" => Some(domain == pattern)
@@ -1226,16 +1439,11 @@ fn rule_verdict(rule : Rule, probe : Probe) -> Bool? {
     "DST-PORT" | "DEST-PORT" => Some(port_match(rule.pattern, probe.port))
     // 源端口是随机临时端口，静态不可知。
     "SRC-PORT" => None
-    // PROTOCOL 只认 TCP/UDP（探针假设）；HTTPS/DOH/QUIC/HTTP 等
-    // 枚举外写法判未知，不当确定不命中跳过。
-    "PROTOCOL" => {
-      let proto = rule.pattern.to_upper()
-      if proto == "TCP" || proto == "UDP" {
-        Some(proto == probe.protocol)
-      } else {
-        None
-      }
-    }
+    // PROTOCOL 单独使用：Shadowrocket 不支持（只能嵌套在 AND/OR
+    // 逻辑规则里，单独写会被忽略），Surge 可单独使用。静态无法确认
+    // 当前 App 是否生效，判未知——绝不把 PROTOCOL,UDP,REJECT 当成
+    // 确定的 UDP 拦截给 WebRTC 假保证。
+    "PROTOCOL" => None
     _ => None
   }
 }
@@ -1266,7 +1474,10 @@ pub fn simulate_probe_with(
   for rule in rules {
     match rule_verdict(rule, probe) {
       Some(true) => {
-        let (class, note, undefined) = classify_with(classifier, rule.policy)
+        let (class, note, undefined, unknown_kind) = classify_with_kind(
+          classifier,
+          rule.policy,
+        )
         return {
           domain: probe.domain,
           expect: probe.expect,
@@ -1277,6 +1488,7 @@ pub fn simulate_probe_with(
           policy_class: class,
           policy_note: note,
           policy_undefined: undefined,
+          policy_unknown_kind: unknown_kind,
           uncertain_no,
           uncertain_raw,
           uncertain_kind,
@@ -1301,6 +1513,7 @@ pub fn simulate_probe_with(
     policy_class: "UNKNOWN",
     policy_note: "没有任何规则命中",
     policy_undefined: false,
+    policy_unknown_kind: "",
     uncertain_no,
     uncertain_raw,
     uncertain_kind,
@@ -1342,6 +1555,35 @@ fn earlier_index(current : Int32, candidate : Int32) -> Int32 {
 }
 
 ///|
+/// 精确重复遮蔽只对「模式被完整捕获、语义已知」的规则类型成立：
+/// AND/OR/NOT 的子条件不展开（模式为空），URL-REGEX 的正则可含
+/// 逗号会被拆段截断，未知类型 App 可能整行忽略——这些同名同模式
+/// 不能证明后者永远命中不到，不进精确索引（真实懒人配置里十几条
+/// AND 规则曾被互报遮蔽）。
+fn is_exact_shadow_kind(kind : String) -> Bool {
+  match kind {
+    "DOMAIN"
+    | "DOMAIN-SUFFIX"
+    | "DOMAIN-KEYWORD"
+    | "DOMAIN-WILDCARD"
+    | "IP-CIDR"
+    | "IP-CIDR6"
+    | "GEOIP"
+    | "DST-PORT"
+    | "DEST-PORT"
+    | "SRC-PORT"
+    | "SRC-IP"
+    | "IP-ASN"
+    | "RULE-SET"
+    | "DOMAIN-SET"
+    | "USER-AGENT"
+    | "PROCESS-NAME"
+    | "SCRIPT" => true
+    _ => false
+  }
+}
+
+///|
 /// 遮蔽索引：对每条规则算出「最早完全遮蔽它的前置规则下标」，-1 表示
 /// 没有（可达）。只判断能本地证明的情形：完全重复、关键词包含、
 /// 后缀包含、`*.后缀` 通配覆盖子域、端口区间包含；FINAL 之后的规则
@@ -1372,9 +1614,29 @@ pub fn compute_shadowers(rules : Array[Rule]) -> Array[Int32] {
     }
     let pattern = normalize_domain_pattern(rule.pattern.to_lower())
     let mut best = -1
-    match exact.get(rule.kind + "\n" + pattern) {
-      Some(c) => best = earlier_index(best, c)
+    // IP 类规则的 no-resolve 改变匹配语义：带 no-resolve 的在前不能
+    // 遮蔽不带的（后者对域名请求仍可能解析后命中）；不带的在前能
+    // 遮蔽带的（同 CIDR 对 IP 请求先命中）。精确索引按此分键。
+    let is_ip_kind = rule.kind == "IP-CIDR" ||
+      rule.kind == "IP-CIDR6" ||
+      rule.kind == "GEOIP"
+    let exact_flag = if is_ip_kind && has_no_resolve(rule) {
+      "nr"
+    } else {
+      "plain"
+    }
+    match exact.get(rule.kind + "\n" + pattern + "\n" + exact_flag) {
+      Some(c) =>
+        if is_exact_shadow_kind(rule.kind) {
+          best = earlier_index(best, c)
+        }
       None => ()
+    }
+    if exact_flag == "nr" && is_exact_shadow_kind(rule.kind) {
+      match exact.get(rule.kind + "\n" + pattern + "\nplain") {
+        Some(c) => best = earlier_index(best, c)
+        None => ()
+      }
     }
     let is_domain_rule = rule.kind == "DOMAIN" ||
       rule.kind == "DOMAIN-SUFFIX" ||
@@ -1483,8 +1745,8 @@ pub fn compute_shadowers(rules : Array[Rule]) -> Array[Int32] {
     shadowers.push(best)
     // 入索引：只有可确定判定的规则才能遮蔽别人
     if rule_deterministic(rule) {
-      let exact_key = rule.kind + "\n" + pattern
-      if exact.get(exact_key) is None {
+      let exact_key = rule.kind + "\n" + pattern + "\n" + exact_flag
+      if is_exact_shadow_kind(rule.kind) && exact.get(exact_key) is None {
         exact[exact_key] = idx
       }
       if rule.kind == "DOMAIN-SUFFIX" && suffix_map.get(pattern) is None {
@@ -1928,7 +2190,7 @@ fn find_cycle_groups(
 /// 基于模拟结果的诊断，带模拟证据：
 /// SIM-01 期望直连却误走代理（耗节点流量）或被拒绝（打不开）
 /// SIM-02 期望代理却误走直连（可能被墙/泄漏）或被拒绝（打不开）
-/// SIM-03 期望拒绝却未被拒绝（STUN 暴露真实 IP）
+/// SIM-03 期望拒绝却未被拒绝（STUN 存在暴露路径，是否真暴露需实测）
 /// SIM-04 规则被前面的规则完全遮蔽，永远命中不到（封顶聚合）
 /// SIM-05 结果不确定：命中前有未知规则可能优先命中，按未知原因分文案
 /// SIM-06 探针没有任何确定规则命中（有未知规则时降级条件措辞）
@@ -1956,7 +2218,25 @@ pub fn check_simulation_probes(
   let nodes = parse_proxy_nodes(lines)
   let classifier = policy_classifier(groups, nodes)
   let shadowers = compute_shadowers(rules)
+  check_simulation_ctx(
+    lines, rules, groups, nodes, classifier, shadowers, probes,
+  )
+}
+
+///|
+/// 同 check_simulation_probes，但复用调用方已解析的规则/组/节点/
+/// 归类器/遮蔽索引（整份体检只解析一遍，不重复计算）。
+pub fn check_simulation_ctx(
+  lines : Array[ConfigLine],
+  rules : Array[Rule],
+  groups : Array[ProxyGroup],
+  nodes : Array[ProxyNode],
+  classifier : PolicyClassifier,
+  shadowers : Array[Int32],
+  probes : Array[Probe],
+) -> Array[Finding] {
   let findings : Array[Finding] = []
+  findings.append(check_config_format(lines))
   let uncertain_domains : Array[String] = []
   let uncertain_reasons : Array[String] = []
   let mut first_uncertain_no = 0
@@ -2003,7 +2283,7 @@ pub fn check_simulation_probes(
             "」可能命中（" +
             result.uncertain_kind +
             "），是否兜底静态无法确定。配置若缺 FINAL，未命中时行为不可控",
-            "在 [Rule] 最后加 FINAL,Proxy 兜底，或把该域名规则写在未知规则之前",
+            "在 [Rule] 最后加 FINAL,<你的纯代理组名> 兜底，或把该域名规则写在未知规则之前",
           ),
         )
       } else {
@@ -2017,7 +2297,7 @@ pub fn check_simulation_probes(
             "（" +
             probe.label +
             "）没有命中任何规则，配置缺 FINAL 兜底时行为不可控",
-            "在 [Rule] 最后加 FINAL,Proxy 兜底",
+            "在 [Rule] 最后加 FINAL,<你的纯代理组名> 兜底",
           ),
         )
       }
@@ -2038,9 +2318,7 @@ pub fn check_simulation_probes(
             first_undefined_note = result.policy_note
           }
         }
-      } else if result.policy_note.contains("类型「") ||
-        result.policy_note.contains("重复定义") ||
-        result.policy_note.contains("引用成环") {
+      } else if result.policy_unknown_kind == "definition" {
         // 定义层 SIM-11/SIM-12 已单独报，不重复汇总成 SIM-07
         ()
       } else {
@@ -2106,7 +2384,11 @@ pub fn check_simulation_probes(
             ""
           }) +
           caveat,
-          "在该规则之前加 DOMAIN-KEYWORD,stun,REJECT",
+          if probe.label.contains("STUN") {
+            "在该规则之前加 DOMAIN-KEYWORD,stun,REJECT"
+          } else {
+            "在该规则之前加该域名的 DOMAIN-SUFFIX,…,REJECT 拒绝规则"
+          },
         ),
       )
     } else if result.expect == "DIRECT" {
@@ -2217,7 +2499,10 @@ pub fn check_simulation_probes(
     let shadower = shadowers[j]
     if shadower >= 0 &&
       rules[shadower].kind != "FINAL" &&
-      rules[j].format_problem.is_empty() {
+      rules[j].format_problem.is_empty() &&
+      unknown_option(rules[j]).is_empty() {
+      // 带未知参数的被遮蔽者不报：extended-matching 等会扩宽匹配
+      // 范围，前置普通规则未必完全覆盖它，「永远命中不到」说不满。
       shadow_total += 1
       if shadow_listed < 20 {
         shadow_listed += 1
@@ -2317,7 +2602,7 @@ pub fn check_simulation_probes(
         first_uncertain_no,
         "模拟说明：" +
         join_names_cap(uncertain_domains, 20) +
-        " 在命中确定规则前先经过未知规则（首个在第 " +
+        " 先经过未知规则（首个在第 " +
         first_uncertain_no.to_string() +
         " 行「" +
         first_uncertain_raw +
@@ -2363,8 +2648,9 @@ pub fn check_simulation_probes(
   let final_at = first_final_index(rules)
   if final_at >= 0 {
     let dead_rules : Array[String] = []
+    let dead_total = rules.length() - final_at - 1
     let mut i = final_at + 1
-    while i < rules.length() {
+    while i < rules.length() && dead_rules.length() < 20 {
       dead_rules.push(
         "第 " + rules[i].no.to_string() + " 行「" + rules[i].raw + "」",
       )
@@ -2379,7 +2665,12 @@ pub fn check_simulation_probes(
           "模拟证据：FINAL 在第 " +
           rules[final_at].no.to_string() +
           " 行，其后规则永远命中不到：" +
-          join_names_cap(dead_rules, 20),
+          join_names_cap(dead_rules, 20) +
+          (if dead_total > 20 {
+            " 等共 " + dead_total.to_string() + " 条"
+          } else {
+            ""
+          }),
           "把 FINAL 挪到 [Rule] 最后一行，或删掉其后无用规则",
         ),
       )

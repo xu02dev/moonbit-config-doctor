@@ -52,6 +52,7 @@ fn sim_of(content : String, domain : String) -> SimResult {
     policy_class: "",
     policy_note: "",
     policy_undefined: false,
+    policy_unknown_kind: "",
     uncertain_no: 0,
     uncertain_raw: "",
     uncertain_kind: "",
@@ -409,11 +410,12 @@ test "unknown options and non-tcp-udp protocol are unknown" {
     assert_true(google.uncertain_no > 0)
     assert_eq(google.policy_class, "DIRECT")
   }
-  // TCP/UDP 确定判定
+  // PROTOCOL 单独使用：Shadowrocket 无效（只能嵌套逻辑规则）、
+  // Surge 有效，静态无法确认，判未知，不当确定拦截
   let udp_conf = "[Rule]\nPROTOCOL,UDP,REJECT\nFINAL,DIRECT\n"
-  assert_eq(sim_of(udp_conf, "stun.l.google.com").policy_class, "REJECT")
-  assert_eq(sim_of(udp_conf, "stun.l.google.com").uncertain_no, 0)
-  assert_eq(sim_of(udp_conf, "www.google.com").policy_class, "DIRECT")
+  assert_true(sim_of(udp_conf, "stun.l.google.com").uncertain_no > 0)
+  assert_eq(sim_of(udp_conf, "stun.l.google.com").policy_class, "DIRECT")
+  assert_true(sim_of(udp_conf, "www.google.com").uncertain_no > 0)
 }
 
 ///|
@@ -443,7 +445,8 @@ test "malformed rules are reported and unknown, not full match" {
 
 ///|
 test "static checks share reachability: final, shadow, udp, suffix cover" {
-  // PROTOCOL,UDP,REJECT：RTC-01 不报严重、RTC-02 全覆盖
+  // PROTOCOL,UDP,REJECT 单独使用在 Shadowrocket 无效：不算拦截，
+  // RTC-01/RTC-02 仍报（不给 WebRTC 假保证）
   let udp_conf =
     #|[General]
     #|dns-server = https://dns.example.com/dns-query
@@ -452,12 +455,8 @@ test "static checks share reachability: final, shadow, udp, suffix cover" {
     #|PROTOCOL,UDP,REJECT
     #|FINAL,DIRECT
     #|
-  for item in check_config(udp_conf) {
-    if item.code == "RTC-01" {
-      assert_true(item.level != "严重")
-    }
-    assert_true(item.code != "RTC-02")
-  }
+  assert_true(has_code(check_config(udp_conf), "RTC-01"))
+  assert_eq(count_code(check_config(udp_conf), "RTC-02"), 3)
   // STUN 拦截规则被 DOMAIN-KEYWORD,tun,DIRECT 遮蔽：不算拦截
   let shadowed =
     #|[Rule]
@@ -590,4 +589,204 @@ test "shadow findings capped and deep nested groups classify" {
   }
   nested += "[Rule]\nDOMAIN-SUFFIX,douyin.com,G199\nFINAL,DIRECT\n"
   assert_eq(sim_of(nested, "www.douyin.com").policy_class, "DIRECT")
+}
+
+///|
+test "unsupported format guard CFG-01 comes first" {
+  // Clash YAML / 空文件 / 无 [Rule] 段：明确报格式不支持，不假装体检
+  let clash = "proxies:\n  - name: HK\nrules:\n  - MATCH,DIRECT\n"
+  let findings = check_config(clash)
+  assert_true(findings.length() > 0)
+  assert_eq(findings[0].code, "CFG-01")
+  assert_eq(findings[0].level, "严重")
+  assert_eq(count_code(check_config(""), "CFG-01"), 1)
+  assert_eq(
+    count_code(check_config("[General]\ndns-server = system\n"), "CFG-01"),
+    1,
+  )
+  // 有 [Rule] 段的正常配置不报 CFG-01
+  assert_eq(count_code(check_config("[Rule]\nFINAL,DIRECT\n"), "CFG-01"), 0)
+}
+
+///|
+test "clean report does not promise no leak" {
+  let report = format_report([], "x.conf")
+  assert_true(report.contains("没发现静态问题"))
+  assert_true(report.contains("不保证实际出口无泄漏"))
+}
+
+///|
+test "adversarial audit regressions" {
+  // 深层嵌套组迭代归类不爆栈（递归版约 8 万层段错误）
+  let groups : Array[ProxyGroup] = []
+  groups.push({
+    name: "G0",
+    kind: "select",
+    members: ["DIRECT"],
+    has_dynamic_members: false,
+    no: 1,
+    raw: "",
+  })
+  let mut i = 1
+  while i < 100000 {
+    groups.push({
+      name: "G" + i.to_string(),
+      kind: "select",
+      members: ["G" + (i - 1).to_string()],
+      has_dynamic_members: false,
+      no: i + 1,
+      raw: "",
+    })
+    i += 1
+  }
+  assert_eq(classify_policy("G99999", groups, []).0, "DIRECT")
+  // no-resolve 在前不遮蔽不带 no-resolve 的同 CIDR/GEOIP 规则
+  let shadow = "[Rule]\n" +
+    "IP-CIDR,1.2.3.0/24,DIRECT,no-resolve\n" +
+    "IP-CIDR,1.2.3.0/24,REJECT\n" +
+    "GEOIP,CN,DIRECT,no-resolve\n" +
+    "GEOIP,CN,REJECT\n" +
+    "FINAL,REJECT\n"
+  assert_eq(count_code(check_config(shadow), "SIM-04"), 0)
+  // 完全相同的重复规则仍报遮蔽
+  let dup = "[Rule]\nIP-CIDR,1.2.3.0/24,DIRECT\nIP-CIDR,1.2.3.0/24,REJECT\nFINAL,DIRECT\n"
+  assert_eq(count_code(check_config(dup), "SIM-04"), 1)
+  // return 含子串 turn 不是 STUN 拦截
+  let rtc = "[Rule]\nDOMAIN-KEYWORD,return,REJECT\nFINAL,DIRECT\n"
+  let rtc_findings = check_config(rtc)
+  assert_eq(count_code(rtc_findings, "RTC-01"), 1)
+  for item in rtc_findings {
+    if item.code == "RTC-01" {
+      assert_eq(item.level, "严重")
+    }
+  }
+  // FINAL,REJECT 时 RTC-01/02 降级提示不报严重
+  let final_reject = check_config("[Rule]\nFINAL,REJECT\n")
+  for item in final_reject {
+    if item.code == "RTC-01" || item.code == "RTC-02" {
+      assert_eq(item.level, "提示")
+    }
+  }
+  // FINAL 前显式放行 STUN 端口仍报严重
+  let allow = "[Rule]\nDEST-PORT,3478,DIRECT\nFINAL,REJECT\n"
+  let mut saw_serious_rtc02 = false
+  for item in check_config(allow) {
+    if item.code == "RTC-02" && item.level == "严重" {
+      saw_serious_rtc02 = true
+    }
+  }
+  assert_true(saw_serious_rtc02)
+  // 自定义探针尾随点规范化
+  let probe_results = simulate_with_probes(
+    "[Rule]\nDOMAIN-SUFFIX,example.com,REJECT\nFINAL,DIRECT\n",
+    [
+      {
+        domain: "example.com.",
+        expect: "REJECT",
+        label: "自定义探针",
+        protocol: "TCP",
+        port: 443,
+      },
+    ],
+  )
+  assert_eq(probe_results[0].policy_class, "REJECT")
+  // DNS 重复 system 只报一条 DNS-02、不误报 DNS-01；ipv6+SVCB 都报
+  let dns = "[General]\ndns-server = system, system\nsvcb = true\nipv6 = true\n[Rule]\nFINAL,DIRECT\n"
+  let dns_findings = check_config(dns)
+  assert_eq(count_code(dns_findings, "DNS-02"), 1)
+  assert_eq(count_code(dns_findings, "DNS-01"), 0)
+  assert_eq(count_code(dns_findings, "DNS-04"), 2)
+  // 畸形 IPv6 CIDR 与只有点的域名模式报 SIM-10
+  let badfmt = "[Rule]\n" +
+    "IP-CIDR6,:::/32,REJECT\n" +
+    "IP-CIDR6,1:2:3:4:5:6:7:8:9/32,REJECT\n" +
+    "DOMAIN-SUFFIX,..,DIRECT\n" +
+    "FINAL,DIRECT\n"
+  assert_eq(count_code(check_config(badfmt), "SIM-10"), 3)
+  // CR 单独换行可解析
+  assert_eq(count_code(check_config("[Rule]\rFINAL,DIRECT\r"), "CFG-01"), 0)
+  // 成环只报 SIM-12，不重复报 SIM-07
+  let cycle = "[Proxy Group]\nA = select, B\nB = select, C\nC = select, B\n[Rule]\nFINAL,A\n"
+  let cycle_findings = check_config(cycle)
+  assert_eq(count_code(cycle_findings, "SIM-12"), 1)
+  assert_eq(count_code(cycle_findings, "SIM-07"), 0)
+  // 大策略组成员名单封顶，归类说明不刷屏
+  let mut big = "[Proxy]\n"
+  i = 0
+  while i < 50 {
+    big += "N" + i.to_string() + " = ss, h.example.com, 443\n"
+    i += 1
+  }
+  big += "[Proxy Group]\nProxy = select"
+  i = 0
+  while i < 50 {
+    big += ", N" + i.to_string()
+    i += 1
+  }
+  big += "\n[Rule]\nFINAL,Proxy\n"
+  let note = sim_of(big, "www.google.com").policy_note
+  assert_true(note.contains("等共 50 个"))
+  assert_true(note.length() < 300)
+}
+
+///|
+test "second semantic audit: shadow kinds, dns keys, fix wording" {
+  // AND/OR/URL-REGEX 不互报遮蔽（子条件/正则不展开，模式不完整）
+  let logic = "[Rule]\n" +
+    "AND,((DOMAIN-SUFFIX,a.com),(DST-PORT,443)),DIRECT\n" +
+    "AND,((DOMAIN-SUFFIX,b.com),(DST-PORT,80)),DIRECT\n" +
+    "OR,((DOMAIN,x.com)),DIRECT\n" +
+    "OR,((DOMAIN,y.com)),DIRECT\n" +
+    "URL-REGEX,^https://a\\.com/.{1,3}$,DIRECT\n" +
+    "URL-REGEX,^https://a\\.com/.{1,3}/x$,DIRECT\n" +
+    "FINAL,DIRECT\n"
+  assert_eq(count_code(check_config(logic), "SIM-04"), 0)
+  // 带未知参数的被遮蔽者不报完全遮蔽（extended-matching 扩宽匹配）
+  let ext = "[Rule]\nDOMAIN-SUFFIX,example.com,DIRECT\n" +
+    "DOMAIN-SUFFIX,example.com,DIRECT,extended-matching\nFINAL,DIRECT\n"
+  assert_eq(count_code(check_config(ext), "SIM-04"), 0)
+  // ssr 节点与 external 策略组是合法类型，不报 SIM-11
+  let kinds = "[Proxy]\nN = ssr, h.example.com, 443\n" +
+    "[Proxy Group]\nProxy = select, N\nExt = external, policy-path=https://example.com/l\n" +
+    "[Rule]\nFINAL,Proxy\n"
+  assert_false(has_code(check_config(kinds), "SIM-11"))
+  assert_eq(sim_of(kinds, "www.google.com").policy_class, "PROXY")
+  // Surge encrypted-dns-server 算已配置加密 DNS，不报 DNS-05
+  let enc = "[General]\nencrypted-dns-server = https://dns.example.com/dns-query\n[Rule]\nFINAL,DIRECT\n"
+  assert_false(has_code(check_config(enc), "DNS-05"))
+  // Shadowrocket 分开的 DNS key 也检查；allow-dns-svcb 报 DNS-04
+  let dnskeys = "[General]\ndns-server = https://dns.example.com/dns-query\n" +
+    "direct-dns-server = 223.5.5.5\nproxy-dns-server = system\n" +
+    "allow-dns-svcb = true\ndns-direct-system = true\n[Rule]\nFINAL,DIRECT\n"
+  let dk = check_config(dnskeys)
+  assert_eq(count_code(dk, "DNS-01"), 1)
+  assert_eq(count_code(dk, "DNS-02"), 2)
+  assert_eq(count_code(dk, "DNS-04"), 1)
+  // FINAL 的 dns-failed 参数不判未知，兜底确定判定
+  let ff = "[Proxy]\nN = ss, h.example.com, 443\n[Proxy Group]\nProxy = select, N\n" +
+    "[Rule]\nFINAL,Proxy,dns-failed\n"
+  assert_eq(sim_of(ff, "www.google.com").policy_class, "PROXY")
+  assert_eq(sim_of(ff, "www.google.com").uncertain_no, 0)
+  assert_false(has_code(check_config(ff), "RTE-04"))
+  // GEOIP 修复建议保留原国家与策略，只加 no-resolve
+  let geo = check_config("[Rule]\nGEOIP,US,REJECT\nFINAL,DIRECT\n")
+  let mut geo_fix_ok = false
+  for item in geo {
+    if item.code == "DNS-03" && item.fix.contains("GEOIP,US,REJECT,no-resolve") {
+      geo_fix_ok = true
+    }
+  }
+  assert_true(geo_fix_ok)
+  // RTC-01：STUN 探针已被域名规则拒绝时降级提示，不报严重
+  let rtc = check_config("[Rule]\nDOMAIN-SUFFIX,com,REJECT\nFINAL,DIRECT\n")
+  for item in rtc {
+    if item.code == "RTC-01" {
+      assert_true(item.level != "严重")
+    }
+  }
+  // RTE-02：关键词/通配直连覆盖算显式直连
+  let rte = check_config(
+    "[Rule]\nDOMAIN-KEYWORD,zjcdn,DIRECT\nDOMAIN-WILDCARD,*.bytecdn.cn,DIRECT\nFINAL,DIRECT\n",
+  )
+  assert_eq(count_code(rte, "RTE-02"), 0)
 }

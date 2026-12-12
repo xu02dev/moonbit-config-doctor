@@ -27,16 +27,76 @@ fn has_serious(findings : Array[Finding]) -> Bool {
 }
 
 ///|
+/// 解析 --probe 参数值「域名:DIRECT|PROXY|REJECT」，成功追加探针返回
+/// true；格式不对返回 false（调用方报错退出 2）。
+fn add_probe_arg(probes : Array[Probe], value : String) -> Bool {
+  match value.split_once(":") {
+    Some((domain_raw, expect)) => {
+      let domain = domain_raw.to_owned().trim().to_owned()
+      let expect_upper = expect.to_owned().trim().to_owned().to_upper()
+      if domain.is_empty() ||
+        domain.contains(" ") ||
+        (
+          expect_upper != "DIRECT" &&
+          expect_upper != "PROXY" &&
+          expect_upper != "REJECT"
+        ) {
+        false
+      } else {
+        probes.push({
+          domain,
+          expect: expect_upper,
+          label: "自定义探针",
+          protocol: "TCP",
+          port: 443,
+        })
+        true
+      }
+    }
+    None => false
+  }
+}
+
+///|
 async fn main {
   let argv = @env.args()
   let mut path = ""
   let mut format = "text"
   let mut command = ""
   let probes = builtin_probes()
+  let mut positional_only = false
   let mut i = 1
   while i < argv.length() {
     let arg = argv[i]
-    if arg == "--format" {
+    if positional_only {
+      if path.is_empty() {
+        path = arg
+        i += 1
+      } else {
+        println("错误：多余的参数 " + arg)
+        usage()
+        @env.exit(2)
+      }
+    } else if arg == "--" {
+      positional_only = true
+      i += 1
+    } else if arg.has_prefix("--format=") {
+      let value = arg[9:].to_owned()
+      if value != "text" && value != "json" {
+        println("错误：--format 只接受 text 或 json")
+        usage()
+        @env.exit(2)
+      }
+      format = value
+      i += 1
+    } else if arg.has_prefix("--probe=") {
+      if !add_probe_arg(probes, arg[8:].to_owned()) {
+        println("错误：--probe 格式应为 域名:DIRECT|PROXY|REJECT")
+        usage()
+        @env.exit(2)
+      }
+      i += 1
+    } else if arg == "--format" {
       if i + 1 >= argv.length() ||
         (argv[i + 1] != "text" && argv[i + 1] != "json") {
         println("错误：--format 只接受 text 或 json")
@@ -46,37 +106,10 @@ async fn main {
       format = argv[i + 1]
       i += 2
     } else if arg == "--probe" {
-      if i + 1 >= argv.length() {
-        println("错误：--probe 需要 域名:DIRECT|PROXY|REJECT")
+      if i + 1 >= argv.length() || !add_probe_arg(probes, argv[i + 1]) {
+        println("错误：--probe 格式应为 域名:DIRECT|PROXY|REJECT")
         usage()
         @env.exit(2)
-      }
-      match argv[i + 1].split_once(":") {
-        Some((domain, expect)) => {
-          let expect_upper = expect.to_owned().to_upper()
-          if domain.is_empty() ||
-            (
-              expect_upper != "DIRECT" &&
-              expect_upper != "PROXY" &&
-              expect_upper != "REJECT"
-            ) {
-            println("错误：--probe 格式应为 域名:DIRECT|PROXY|REJECT")
-            usage()
-            @env.exit(2)
-          }
-          probes.push({
-            domain: domain.to_owned(),
-            expect: expect_upper,
-            label: "自定义探针",
-            protocol: "TCP",
-            port: 443,
-          })
-        }
-        None => {
-          println("错误：--probe 格式应为 域名:DIRECT|PROXY|REJECT")
-          usage()
-          @env.exit(2)
-        }
       }
       i += 2
     } else if arg == "check" || arg == "simulate" {
@@ -87,6 +120,9 @@ async fn main {
       }
       command = arg
       i += 1
+    } else if arg == "--help" || arg == "-h" {
+      usage()
+      @env.exit(0)
     } else if arg.has_prefix("-") {
       println("错误：未知参数 " + arg)
       usage()

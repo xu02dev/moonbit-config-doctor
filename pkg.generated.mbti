@@ -10,29 +10,47 @@ pub fn builtin_probes() -> Array[Probe]
 
 pub fn check_config(String) -> Array[Finding]
 
+pub fn check_config_format(Array[ConfigLine]) -> Array[Finding]
+
 pub fn check_config_probes(String, Array[Probe]) -> Array[Finding]
 
 pub fn check_dns_servers(Array[ConfigLine]) -> Array[Finding]
 
 pub fn check_domestic_cdn(Array[ConfigLine]) -> Array[Finding]
 
+pub fn check_domestic_cdn_ctx(Array[Rule], PolicyClassifier, Array[Int32]) -> Array[Finding]
+
 pub fn check_final(Array[ConfigLine]) -> Array[Finding]
 
+pub fn check_final_ctx(Array[Rule], PolicyClassifier) -> Array[Finding]
+
 pub fn check_geoip(Array[ConfigLine]) -> Array[Finding]
+
+pub fn check_geoip_ctx(Array[Rule], Array[Int32]) -> Array[Finding]
 
 pub fn check_ipv6(Array[ConfigLine]) -> Array[Finding]
 
 pub fn check_pcdn(Array[ConfigLine]) -> Array[Finding]
 
+pub fn check_pcdn_ctx(Array[Rule], PolicyClassifier, Array[Int32]) -> Array[Finding]
+
 pub fn check_ruleset_order(Array[ConfigLine]) -> Array[Finding]
 
+pub fn check_ruleset_order_ctx(Array[Rule], PolicyClassifier, Array[Int32]) -> Array[Finding]
+
 pub fn check_simulation(String) -> Array[Finding]
+
+pub fn check_simulation_ctx(Array[ConfigLine], Array[Rule], Array[ProxyGroup], Array[ProxyNode], PolicyClassifier, Array[Int32], Array[Probe]) -> Array[Finding]
 
 pub fn check_simulation_probes(String, Array[Probe]) -> Array[Finding]
 
 pub fn check_stun_domain(Array[ConfigLine]) -> Array[Finding]
 
+pub fn check_stun_domain_ctx(Array[Rule], PolicyClassifier, Array[Int32]) -> Array[Finding]
+
 pub fn check_stun_ports(Array[ConfigLine]) -> Array[Finding]
+
+pub fn check_stun_ports_ctx(Array[Rule], PolicyClassifier, Array[Int32]) -> Array[Finding]
 
 pub fn check_stun_response(Array[ConfigLine]) -> Array[Finding]
 
@@ -41,6 +59,8 @@ pub fn cidr_match(String, String) -> Bool
 pub fn classify_policy(String, Array[ProxyGroup], Array[ProxyNode]) -> (String, String, Bool)
 
 pub fn classify_with(PolicyClassifier, String) -> (String, String, Bool)
+
+pub fn classify_with_kind(PolicyClassifier, String) -> (String, String, Bool, String)
 
 pub fn compute_shadowers(Array[Rule]) -> Array[Int32]
 
@@ -109,6 +129,8 @@ pub fn wildcard_match(String, String) -> Bool
 // Errors
 
 // Types and methods
+type ClassifyFrame
+
 pub struct ConfigLine {
   no : Int32
   section : String
@@ -131,7 +153,7 @@ pub struct PolicyClassifier {
   node_index : @hashmap.HashMap[String, Int32]
   group_count : @hashmap.HashMap[String, Int32]
   node_count : @hashmap.HashMap[String, Int32]
-  cache : @hashmap.HashMap[String, (String, String, Bool)]
+  cache : @hashmap.HashMap[String, (String, String, Bool, String)]
   visiting : @hashmap.HashMap[String, Bool]
 }
 
@@ -178,6 +200,7 @@ pub struct SimResult {
   policy_class : String
   policy_note : String
   policy_undefined : Bool
+  policy_unknown_kind : String
   uncertain_no : Int32
   uncertain_raw : String
   uncertain_kind : String
