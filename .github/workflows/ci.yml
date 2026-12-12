@@ -1,0 +1,38 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install MoonBit CLI
+        run: |
+          curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash
+          echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
+      - name: Toolchain version
+        run: moon version --all
+      - name: Format check
+        run: moon fmt --check
+      - name: Check (deny warnings)
+        run: moon check --deny-warn
+      - name: Test
+        run: moon test
+      - name: Smoke - bad fixture must report serious findings (exit 1)
+        run: |
+          set +e
+          moon run . -- check fixtures/bad.conf > /tmp/bad.txt
+          code=$?
+          head -2 /tmp/bad.txt
+          test "$code" -eq 1
+      - name: Smoke - good fixture must be clean (exit 0)
+        run: moon run . -- check fixtures/good.conf
+      - name: Smoke - unsupported format must be flagged CFG-01
+        run: |
+          printf 'proxies:\n  - name: HK\nrules:\n  - MATCH,DIRECT\n' > /tmp/clash.yaml
+          set +e
+          moon run . -- check /tmp/clash.yaml > /tmp/clash.txt
+          code=$?
+          grep -q "CFG-01" /tmp/clash.txt && test "$code" -eq 1
